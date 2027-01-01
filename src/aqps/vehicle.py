@@ -5,8 +5,8 @@ E_session : energy the operator would like added this visit (soft target, Eq. 3/
 E_mission : next trip + return + reserve - arrival energy (hard target for priority EVs, Eq. 10)
 """
 
-from dataclasses import dataclass, field, replace
-from typing import Dict, Any
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
 
 
 @dataclass
@@ -35,11 +35,9 @@ class Vehicle:
     is_priority: bool = False
     energy_delivered: float = 0.0
     atc_score: float = 0.0
-    laxity_h: float = 0.0
     safe_released: bool = False
     preempted_count: int = 0
     rotated_count: int = 0
-    extra: Dict[str, Any] = field(default_factory=dict)
 
     # ---- derived quantities -------------------------------------------------
     @property
@@ -63,14 +61,20 @@ class Vehicle:
     def done(self) -> bool:
         return self.session_remaining <= 1e-3
 
-    def present(self, t: int) -> bool:
-        return self.arrival_idx <= t < self.departure_idx
+    def laxity(self, t: int, dt_h: float) -> float:
+        """Spare hours before departure if the full session is charged at maximum power."""
+        return (self.departure_idx - t) * dt_h - self.session_remaining / self.p_max_kw
 
-    def clone(self) -> "Vehicle":
-        return replace(self, extra=dict(self.extra))
+    def mission_slack(self, t: int, dt_h: float) -> float:
+        """Spare hours before departure if only the mission energy is charged at maximum power."""
+        return (self.departure_idx - t) * dt_h - self.mission_remaining / self.p_max_kw
+
+    def feasible_power(self, power_kw: float, dt_h: float) -> float:
+        """Clip a power command to the charger limit and the energy still wanted this step."""
+        return max(0.0, min(power_kw, self.p_max_kw, self.session_remaining / dt_h))
 
     @staticmethod
-    def from_record(ev: Dict[str, Any], reserve_frac: float = None) -> "Vehicle":
+    def from_record(ev: Dict[str, Any], reserve_frac: Optional[float] = None) -> "Vehicle":
         is_p = ev["priority"] == "High"
         reserve = float(ev["reserve_kwh"])
         trip = float(ev["next_trip_kwh"])

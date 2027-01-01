@@ -1,5 +1,5 @@
 """
-Paper figures 3-8 (Figs 1-2 are diagrams drawn in the manuscript).
+Paper figures 3-7 (Figs 1-2 are TikZ diagrams in paper/figures/src).
 
   fig3_service       E1: mission sufficiency and non-priority fulfilment, S1-S3 x {45, 90} EVs
   fig4a_cumulative_cost  E1 raw traces: cumulative grid energy cost, S2 and S3 x {45, 90} EVs
@@ -18,15 +18,22 @@ from matplotlib.patches import Patch
 
 from . import common as C
 
-def bar(ax, x, h, m, w, bottom=None, **kw):
-    return ax.bar(x, h, w, bottom=bottom, color=C.COLOR[m], hatch=C.HATCH.get(m),
-                  edgecolor="white", linewidth=0.6, **kw)
+PEAK_H = C.cfg()["tariff"]["peak"]["windows"][0]
+DASHED = (0, (3, 1.5))
 
 
-def method_legend(fig, methods, y=1.0, ncol=None):
+def shade_peak(ax):
+    ax.axvspan(*PEAK_H, color="#f4f4f4", zorder=0, linewidth=0)
+
+
+def bar(ax, x, h, m, w):
+    ax.bar(x, h, w, color=C.COLOR[m], hatch=C.HATCH.get(m), edgecolor="white", linewidth=0.6)
+
+
+def method_legend(fig, methods):
     handles = [Patch(facecolor=C.COLOR[m], hatch=C.HATCH.get(m), edgecolor="white", linewidth=0.6,
                      label=C.LABEL[m]) for m in methods]
-    fig.legend(handles=handles, loc="upper center", ncol=ncol or len(methods), bbox_to_anchor=(0.5, y),
+    fig.legend(handles=handles, loc="upper center", ncol=len(methods), bbox_to_anchor=(0.5, 1.0),
                handlelength=1.4, handleheight=0.9, columnspacing=1.2)
 
 
@@ -43,7 +50,7 @@ def fig3_service():
         for i, (col, ylab) in enumerate(metrics):
             ax = axes[i, j]
             for k, m in enumerate(C.FIG_METHODS):
-                vals = [d[(d.fleet_size == size) & (d.scenario == s) & (d.method == m)][col].iloc[0] for s in C.SCEN]
+                vals = [C.one(d, fleet_size=size, scenario=s, method=m)[col] for s in C.SCEN]
                 bar(ax, np.arange(3) + (k - (n - 1) / 2) * w, vals, m, w)
             ax.set_ylim(0, 105)
             ax.set_yticks([0, 25, 50, 75, 100])
@@ -53,7 +60,7 @@ def fig3_service():
             if j == 0:
                 ax.set_ylabel(ylab)
             if i == 0:
-                f = fl[size] if size in fl else fl[str(size)]
+                f = fl[size]
                 ax.set_title(f"{size} EVs, {f['n_evse']} EVSEs, {int(f['site_kw'])} kW site limit", pad=4)
     method_legend(fig, C.FIG_METHODS)
     fig.subplots_adjust(left=0.085, right=0.995, top=0.875, bottom=0.075, hspace=0.18, wspace=0.06)
@@ -61,37 +68,26 @@ def fig3_service():
 
 
 # ----------------------------------------------------------------------------- Fig 4a
-def tariff_per_step(T):
-    """ToU price ($/kWh) of each 15-min step from config (windows in local hours, wrap at 24)."""
-    tar = C.cfg()["tariff"]
-    hrs = C.step_to_hour(np.arange(T)) % 24
-    price = np.zeros(T)
-    for tier in tar.values():
-        for a, b in tier["windows"]:
-            price[(hrs >= a) & (hrs < b)] = tier["price"]
-    return price
-
-
-CUM_LS = {"EDF": (0, (5, 1.5, 1, 1.5)), "Offline-Optimal": (0, (3, 1.5))}
+CUM_LS = {"EDF": (0, (5, 1.5, 1, 1.5)), "Offline-Optimal": DASHED}
 
 
 def fig4a_cumulative_cost():
-    """Cumulative grid energy cost: sum over steps of net import (kW) x price x 0.25 h. The end value
+    """Cumulative grid energy cost: sum over steps of net import (kW) x price x step length. The end value
     equals cost_total in E1/summary/runs.csv (checked below)."""
     d = C.runs("E1")
+    tariff = np.array(C.fleet_data(90)["environment"]["tou_tariff"])   # the same for every fleet
     fig, axes = plt.subplots(2, 2, figsize=(C.W2, 3.45), sharex=True)
     for i, s in enumerate(["S2_Contention", "S3_PeakStress"]):
         for j, size in enumerate([45, 90]):
             ax = axes[i, j]
-            ax.axvspan(15, 21, color="#f4f4f4", zorder=0, linewidth=0)
+            shade_peak(ax)
             for m in C.FIG_METHODS:
                 r = C.raw("E1", f"{m}_{s}_{size}EV")
-                net = np.maximum(0.0, np.asarray(r["trace"]["net"], dtype=float))
-                T = net.size
-                cum = np.concatenate([[0.0], np.cumsum(net * tariff_per_step(T) * 0.25)])
-                ref = d[(d.fleet_size == size) & (d.scenario == s) & (d.method == m)].cost_total.iloc[0]
+                net = np.array(r["trace"]["net"])
+                cum = np.concatenate([[0.0], np.cumsum(net * tariff * C.STEP_H)])
+                ref = C.one(d, fleet_size=size, scenario=s, method=m).cost_total
                 assert abs(cum[-1] - ref) < 0.01, (m, s, size, cum[-1], ref)
-                ax.plot(C.step_to_hour(np.arange(T + 1)), cum, color=C.COLOR[m], linewidth=1.1,
+                ax.plot(C.step_to_hour(np.arange(cum.size)), cum, color=C.COLOR[m], linewidth=1.1,
                         linestyle=CUM_LS.get(m, "-"), zorder=3 if m == "AQPS-RT-ET" else 2)
             C.hour_ticks(ax, 6, 36, every=6)
             ax.set_xlim(6, 36)
@@ -114,7 +110,8 @@ def fig4a_cumulative_cost():
 # ----------------------------------------------------------------------------- Fig 4
 def fig4_cost_tiers():
     d = C.runs("E1")
-    tiers = ["off_peak", "shoulder", "peak"]
+    tiers = list(C.TIER_LABEL)
+    two_line = {"Offline-Optimal": "Offline-\nOpt.", "AQPS-static": "AQPS-\nstatic", "AQPS-RT-ET": "AQPS-\nRT-ET"}
     fig, axes = plt.subplots(2, 2, figsize=(C.W2, 3.45))
     x = np.arange(len(C.FIG_METHODS))
     for i, s in enumerate(["S2_Contention", "S3_PeakStress"]):
@@ -128,7 +125,6 @@ def fig4_cost_tiers():
                 bottom += v
             top = bottom.max()
             ax.set_xticks(x)
-            two_line = {"Offline-Optimal": "Offline-\nOpt.", "AQPS-static": "AQPS-\nstatic", "AQPS-RT-ET": "AQPS-\nRT-ET"}
             ax.set_xticklabels([two_line.get(m, C.LABEL[m]) for m in C.FIG_METHODS] if i == 1 else [], rotation=0)
             ax.tick_params(axis="x", length=0)
             ax.set_ylim(0, top * 1.06)
@@ -149,17 +145,20 @@ def fig4_cost_tiers():
 EVENT_MARK = {1: ("X", "Preempted (Tier 1)"), 2: ("s", "Safe release (Tier 2)"), 3: ("P", "Rotated (Tier 3)")}
 
 
+def delivered_kwh(trace, vid):
+    """Cumulative energy of one vehicle at the end of each step."""
+    return np.cumsum(np.array(trace["power"].get(vid, [0.0] * len(trace["gross"]))) * C.STEP_H)
+
+
 def disconnect_events(res):
     """{vehicle: [(t, tier)]} for EVSE disconnections of a vehicle that is still at the depot and has
     not finished its session. Tier from the trace: non-priority before -> Tier 1; priority before and
     safe-released (non-priority after, safe_released flag) -> Tier 2; otherwise priority -> Tier 3."""
     tr, per = res["trace"], {e["id"]: e for e in res["per_ev"]}
-    T = len(tr["gross"])
-    conn = [set(c) for c in tr["connected"]]
-    pri = [set(p) for p in tr["priority"]]
+    conn, pri = tr["connected"], tr["priority"]
     out = {}
     for v, e in per.items():
-        cum = np.cumsum(np.asarray(tr["power"].get(v, [0.0] * T)) * 0.25)
+        cum = delivered_kwh(tr, v)
         for t in range(max(1, e["arrival_idx"] + 1), e["departure_idx"]):
             if v in conn[t - 1] and v not in conn[t] and cum[t - 1] < e["e_session"] - 0.01:
                 if v not in pri[t - 1]:
@@ -197,7 +196,10 @@ def _swim_selection(P):
     under both LLF and EDF (rank by min of the two shortfalls; ties: id), then 1 non-priority EV most
     often preempted by AQPS-RT-ET (ties: earliest arrival, id)."""
     A, L, D = P["AQPS-RT-ET"], P["LLF"], P["EDF"]
-    short = lambda R, i: max(0.0, R[i]["e_mission"] - R[i]["delivered"])
+
+    def short(R, i):
+        return max(0.0, R[i]["e_mission"] - R[i]["delivered"])
+
     pri = [i for i, e in A.items() if e["roster_priority"] and e["delivered"] >= e["e_mission"] - 0.1]
     pri.sort(key=lambda i: (-min(short(L, i), short(D, i)), i))
     npr = [i for i, e in A.items() if not e["roster_priority"] and e["preempted"] > 0]
@@ -211,10 +213,16 @@ def swim_runs():
     return R, P, _swim_selection(P)
 
 
+def evse_state(method, trace, ev, cum, t):
+    """Key of STATE_LABEL for one vehicle at step t. LLF and EDF have no priority set: use the roster flag."""
+    if ev["id"] not in trace["connected"][t]:
+        return "done" if t > 0 and cum[t - 1] >= ev["e_session"] - 0.01 else "wait"
+    priority = ev["id"] in trace["priority"][t] if method.startswith("AQPS") else ev["roster_priority"]
+    return "p" if priority else "np"
+
+
 def fig5_swimlane_s3():
-    """EVSE state of 3 EVs under AQPS-RT-ET, LLF and EDF, E1 S3 90 EVs (no operator injection). On-EVSE
-    state as priority uses the method's priority set for AQPS and the roster flag for LLF/EDF (no
-    priority set). End label: mission outcome (P) or delivered share of the session energy (NP)."""
+    """EVSE state of 3 EVs under AQPS-RT-ET, LLF and EDF, E1 S3 90 EVs (no operator injection). End label: mission outcome (P) or delivered share of the session energy (NP)."""
     R, P, sel = swim_runs()
     T = len(R["AQPS-RT-ET"]["trace"]["gross"])
     hrs = C.step_to_hour(np.arange(T + 1))
@@ -225,21 +233,13 @@ def fig5_swimlane_s3():
     for k, (ax, m) in enumerate(zip(axes, SWIM_METHODS)):
         r, per = R[m], P[m]
         tr = r["trace"]
-        conn = [set(c) for c in tr["connected"]]
-        pri = [set(p) for p in tr["priority"]]
-        aqps = m.startswith("AQPS")
         events = disconnect_events(r)
-        ax.axvspan(15, 21, color="#f4f4f4", zorder=0, linewidth=0)
+        shade_peak(ax)
         for y, v in enumerate(sel):
             e = per[v]
-            cum = np.cumsum(np.asarray(tr["power"].get(v, [0.0] * T)) * 0.25)
+            cum = delivered_kwh(tr, v)
             for t in range(e["arrival_idx"], e["departure_idx"]):
-                if v not in conn[t]:
-                    st = "done" if t > 0 and cum[t - 1] >= e["e_session"] - 0.01 else "wait"
-                elif aqps:
-                    st = "p" if v in pri[t] else "np"
-                else:
-                    st = "p" if e["roster_priority"] else "np"
+                st = evse_state(m, tr, e, cum, t)
                 ax.broken_barh([(hrs[t], hrs[t + 1] - hrs[t])], (y - 0.32, 0.64), facecolor=STATE_COLOR[st],
                                edgecolor=STATE_EDGE.get(st, "white"), linewidth=0.3, zorder=2)
                 used_st.add(st)
@@ -294,7 +294,7 @@ def fig7_aemo():
         ax = fig.add_subplot(gs[0, 2 * k:2 * k + 2])
         ax.step(hrs[m], np.asarray(dd["pv_actual_kw"])[m], where="post", color=C.INK, linewidth=1.1)
         ax.step(hrs[m], np.asarray(dd["pv_forecast_kw"])[m], where="post", color=C.COLOR["AQPS-RT-ET"],
-                linewidth=1.1, linestyle=(0, (3, 1.5)))
+                linewidth=1.1, linestyle=DASHED)
         ax.set_ylim(0, 20.5)
         ax.set_xlim(6, 20)
         C.hour_ticks(ax, 6, 20, every=4)
@@ -303,7 +303,7 @@ def fig7_aemo():
         if k == 0:
             ax.set_ylabel("PV (kW, 20 kW array)")
     fig.legend(handles=[Line2D([], [], color=C.INK, label="Actual (ROOFTOP_PV_ACTUAL)"),
-                        Line2D([], [], color=C.COLOR["AQPS-RT-ET"], linestyle=(0, (3, 1.5)),
+                        Line2D([], [], color=C.COLOR["AQPS-RT-ET"], linestyle=DASHED,
                                label="Day-ahead forecast (ROOFTOP_PV_FORECAST)")],
                loc="upper center", ncol=2, bbox_to_anchor=(0.5, 1.0))
     meths = ["LLF", "EDF", "MPC-only", "AQPS-static", "AQPS-RT-ET"]

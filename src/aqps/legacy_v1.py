@@ -11,68 +11,58 @@ Layer 2: soft QP, 12-step horizon: min sum(price*P_grid) + 0.1*sum(P_grid^2) + 1
 """
 
 import time
-import warnings
-from typing import Dict, List
+from typing import Dict
 
 import cvxpy as cp
 
-from .data_structures import Vehicle
+from .interface import StepInput, StepResult
+from .solver import OK, solve_problem
+from .vehicle import Vehicle
+
+HORIZON = 12
 
 
 class AQPSv1Scheduler:
-    def __init__(self, n_evse: int, site_kw: float, dt_h: float, solver: str, horizon: int = 12):
-        self.M, self.site, self.dt, self.H = int(n_evse), float(site_kw), float(dt_h), int(horizon)
-        self.solver = solver.upper()
+    def __init__(self, cfg: Dict, n_evse: int, site_kw: float):
+        self.M, self.site_kw = n_evse, site_kw
+        self.dt = cfg["time"]["step_minutes"] / 60.0
+        self.solver = cfg["optimizer"]["solver"]
 
     def _min_rate(self, v: Vehicle, t: int) -> float:
-        rem_h = (v.departure_idx - t) * self.dt
-        if rem_h <= 0:
-            return v.p_max_kw
-        return min(v.p_max_kw, v.session_remaining / rem_h)
+        return min(v.p_max_kw, v.session_remaining / ((v.departure_idx - t) * self.dt))
 
-    def step(self, t: int, present: List[Vehicle], tou, pv, bess) -> Dict:
-        for v in present:
+    def step(self, obs: StepInput) -> StepResult:
+        t = obs.t
+        for v in obs.present:
             v.is_priority = v.day_ahead_priority
-        ranked = sorted(present, key=lambda v: (0 if v.is_priority else 1, v.arrival_idx, v.id))
-        cand = ranked[: self.M]
-        cap = self.site + float(pv[0]) + float(bess[0])
+        cand = sorted(obs.present, key=lambda v: (not v.is_priority, v.arrival_idx, v.id))[:self.M]
+        cap = self.site_kw + obs.pv[0] + obs.bess[0]
         while cand and sum(self._min_rate(v, t) for v in cand if v.is_priority) > cap:
             cand.pop()
-        active = [v for v in cand if v.session_remaining > 1e-3]
+        out = StepResult(connected=[v.id for v in cand])
+        active = [v for v in cand if not v.done]
         if not active:
-            return {"commands": {}, "connected": [v.id for v in cand], "solves": 0, "solve_ms": 0.0,
-                    "status": "empty"}
+            return out
 
-        H = min(self.H, len(tou))
-        n = len(active)
-        P_ev = cp.Variable((n, H), nonneg=True)
+        H = min(HORIZON, len(obs.tou))
+        P_ev = cp.Variable((len(active), H), nonneg=True)
         P_grid = cp.Variable(H)
-        slack = cp.Variable(n, nonneg=True)
-        cons = [P_grid + pv[:H] + bess[:H] == cp.sum(P_ev, axis=0), P_grid <= self.site,
-                cp.sum(P_ev, axis=0) <= self.site]
+        slack = cp.Variable(len(active), nonneg=True)
+        cons = [P_grid + obs.pv[:H] + obs.bess[:H] == cp.sum(P_ev, axis=0), P_grid <= self.site_kw,
+                cp.sum(P_ev, axis=0) <= self.site_kw]
         for i, v in enumerate(active):
-            cons.append(P_ev[i, :] <= v.p_max_kw)
-            w = min(H, v.departure_idx - t)
-            if w <= 0:
-                cons.append(P_ev[i, :] == 0)
-                continue
-            cons.append(cp.sum(P_ev[i, :w]) * self.dt >= v.session_remaining - slack[i])
-            if w < H:
-                cons.append(P_ev[i, w:] == 0)
-        obj = cp.sum(cp.multiply(tou[:H], P_grid)) + 0.1 * cp.sum_squares(P_grid) + 1000 * cp.sum(slack)
-        prob = cp.Problem(cp.Minimize(obj), cons)
+            dwell = min(H, v.departure_idx - t)
+            cons += [P_ev[i, :] <= v.p_max_kw, cp.sum(P_ev[i, :dwell]) * self.dt >= v.session_remaining - slack[i]]
+            if dwell < H:
+                cons.append(P_ev[i, dwell:] == 0)
+        obj = cp.sum(cp.multiply(obs.tou[:H], P_grid)) + 0.1 * cp.sum_squares(P_grid) + 1000 * cp.sum(slack)
+
         t0 = time.perf_counter()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            try:
-                prob.solve(solver=self.solver, verbose=False)
-                status = prob.status
-            except cp.SolverError as exc:
-                status = f"solver_error:{exc.__class__.__name__}"
+        status = solve_problem(cp.Problem(cp.Minimize(obj), cons), self.solver)
         ms = (time.perf_counter() - t0) * 1000.0
-        cmds = {}
-        if status in ("optimal", "optimal_inaccurate") and P_ev.value is not None:
-            for i, v in enumerate(active):
-                cmds[v.id] = float(max(0.0, P_ev.value[i, 0]))
-        return {"commands": cmds, "connected": [v.id for v in cand], "solves": 1, "solve_ms": ms,
-                "status": status}
+        out.l2_solves, out.l2_ms, out.compute_ms = 1, [ms], ms
+        if status in OK:
+            out.commands = {v.id: max(0.0, float(P_ev.value[i, 0])) for i, v in enumerate(active)}
+        else:
+            out.nonoptimal = 1
+        return out

@@ -24,14 +24,14 @@ import sys
 from datetime import datetime
 
 import numpy as np
-import yaml
 
-CFG = yaml.safe_load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "experiments.yaml")))
+from src.experiments.inputs import load_config
+
+CFG = load_config()
 DT_H = CFG["time"]["step_minutes"] / 60.0
 N_STEPS = CFG["time"]["n_steps"]
 START_H = CFG["time"]["start_hour"]
-INFRA = {int(k): v for k, v in CFG["fleets"].items()}
-SCENARIOS = ["S1_Baseline", "S2_Contention", "S3_PeakStress"]
+INFRA = CFG["fleets"]
 
 # Commercial van archetypes (Vales-Alonso & Alcaraz 2026; Fiori & Marzano 2018)
 ARCHETYPES = {
@@ -45,19 +45,11 @@ def clock_hour(step: int) -> float:
     return (START_H + step * DT_H) % 24.0
 
 
-def tou_profile():
-    prices = []
-    for s in range(N_STEPS):
-        h = clock_hour(s)
-        price = None
-        for tier in ("peak", "shoulder", "off_peak"):
-            for a, b in CFG["tariff"][tier]["windows"]:
-                if a <= h < b:
-                    price = CFG["tariff"][tier]["price"]
-        if price is None:
-            raise RuntimeError(f"No tariff window covers hour {h}")
-        prices.append(price)
-    return prices
+def tou_price(hour: float) -> float:
+    for tier in CFG["tariff"].values():
+        if any(start <= hour < end for start, end in tier["windows"]):
+            return tier["price"]
+    raise RuntimeError(f"No tariff window covers hour {hour}")
 
 
 def bess_profile():
@@ -257,7 +249,8 @@ def main():
     if not os.path.exists(args.pv_json):
         sys.exit(f"{args.pv_json} not found. Run scripts/download_aemo_pv.py and "
                  f"scripts/prepare_aemo_pv.py first (real AEMO data; no synthetic fallback).")
-    pv = json.load(open(args.pv_json))
+    with open(args.pv_json) as f:
+        pv = json.load(f)
     ref = [d for d in pv["days"] if d.get("reference")]
     if len(ref) != 1:
         sys.exit("Expected exactly one reference day in the PV file")
@@ -268,7 +261,7 @@ def main():
         "start_time_aest": start.isoformat(sep=" "),
         "step_hours": DT_H,
         "n_steps": N_STEPS,
-        "tou_tariff": tou_profile(),
+        "tou_tariff": [tou_price(clock_hour(s)) for s in range(N_STEPS)],
         "pv_forecast": ref["pv_forecast_kw"],
         "pv_actual": ref["pv_actual_kw"],
         "pv_day": ref["date"],

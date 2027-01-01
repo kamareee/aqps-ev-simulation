@@ -18,14 +18,14 @@ has status 'infeasible' and the caller decides (re-run Layer 0, or the logged so
 """
 
 import time
-import warnings
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Collection, Dict, List
 
 import cvxpy as cp
 import numpy as np
 
-OK = ("optimal", "optimal_inaccurate")
+from .solver import OK, solve_problem
+from .vehicle import Vehicle
 
 
 @dataclass
@@ -34,74 +34,72 @@ class OptResult:
     ids: List[str]
     schedule: np.ndarray            # (n, H) kW
     horizon: int
-    objective: float = float("nan")
     solve_ms: float = 0.0           # wall time incl. CVXPY canonicalisation
-    solver_ms: float = 0.0          # solver-reported time
-    solver: str = ""
-    n_vars: int = 0
-    soft: bool = False              # True if Eq. 10 was relaxed into the penalty (logged fallback)
-    mission_shortfall: Dict[str, float] = field(default_factory=dict)
+    mission_shortfall: Dict[str, float] = field(default_factory=dict)   # kWh per priority EV
+
+    @property
+    def ok(self) -> bool:
+        return self.status in OK
+
+    @property
+    def empty(self) -> bool:
+        """Nothing to schedule, so no solver was called."""
+        return self.status == "empty"
 
     def plan(self) -> Dict[str, np.ndarray]:
-        return {vid: self.schedule[i] for i, vid in enumerate(self.ids)}
+        return dict(zip(self.ids, self.schedule)) if self.ok else {}
 
 
 class TOUOptimizer:
-    def __init__(self, site_kw: float, dt_h: float, alpha1: float, alpha2: float, alpha3: float,
-                 x_min_pri_kw: float, solver: str = "MOSEK", mission_soft_weight: float = 10.0):
+    def __init__(self, cfg: Dict, site_kw: float):
+        o = cfg["optimizer"]
         self.site_kw = float(site_kw)
-        self.dt = float(dt_h)
-        self.a1, self.a2, self.a3 = float(alpha1), float(alpha2), float(alpha3)
-        self.x_min = float(x_min_pri_kw)
-        self.solver = solver.upper()
-        self.mission_soft_weight = float(mission_soft_weight)
+        self.dt = cfg["time"]["step_minutes"] / 60.0
+        self.a1, self.a2, self.a3 = o["alpha1"], o["alpha2"], o["alpha3"]
+        self.x_min = o["x_min_priority_kw"]
+        self.solver = o["solver"]
+        self.mission_soft_weight = o["mission_soft_weight"]
         if self.solver not in cp.installed_solvers():
             raise RuntimeError(f"Solver {self.solver} not installed (installed: {cp.installed_solvers()}). "
                                f"Install/licence it or set optimizer.solver explicitly in config.")
 
-    # ------------------------------------------------------------------
-    def solve(self, k: int, evs: List[Dict], tou: np.ndarray, pv: np.ndarray, bess: np.ndarray,
-              soft: bool = False, horizon_cap: Optional[int] = None) -> OptResult:
-        """evs: dicts with id, session_rem, mission_rem, p_max, dep_idx, is_priority.
-        tou/pv/bess are arrays starting at step k."""
+    def _minimum_profile(self, mission_kwh: float, p_max_kw: float, dwell: int, horizon: int) -> np.ndarray:
+        """Eq. 8: x_min from now until the mission energy is covered; the last step takes the remainder."""
+        profile = np.zeros(horizon)
+        rate = min(self.x_min, p_max_kw)
+        full_steps = int(np.floor(mission_kwh / (rate * self.dt) + 1e-9))
+        profile[:min(full_steps, dwell)] = rate
+        if full_steps < dwell:
+            profile[full_steps] = max(0.0, mission_kwh - full_steps * rate * self.dt) / self.dt
+        return profile
+
+    def solve(self, t: int, vehicles: List[Vehicle], priority_ids: Collection[str], tou: np.ndarray,
+              pv: np.ndarray, bess: np.ndarray, soft: bool = False) -> OptResult:
+        """Schedule `vehicles` from step t; tou/pv/bess start at step t. `soft` moves Eq. 10 into the
+        objective (logged fallback) and drops Eq. 8."""
         t0 = time.perf_counter()
-        ids = [e["id"] for e in evs]
-        n = len(evs)
+        n, dt = len(vehicles), self.dt
         if n == 0:
             return OptResult("empty", [], np.zeros((0, 0)), 0)
-        H = max(1, max(int(e["dep_idx"]) - k for e in evs))
-        H = min(H, len(tou)) if horizon_cap is None else min(H, len(tou), horizon_cap)
-        dt = self.dt
+        H = min(len(tou), max(1, max(v.departure_idx for v in vehicles) - t))
 
-        X_max = np.zeros((n, H))
-        X_min = np.zeros((n, H))
-        sess = np.zeros(n)
-        miss = np.zeros(n)
-        pri = np.zeros(n, dtype=bool)
-        for i, e in enumerate(evs):
-            w = max(0, min(H, int(e["dep_idx"]) - k))
-            X_max[i, :w] = float(e["p_max"])
-            sess[i] = max(0.0, float(e["session_rem"]))
-            miss[i] = min(sess[i], max(0.0, float(e["mission_rem"])))
-            pri[i] = bool(e["is_priority"])
+        sess = np.array([v.session_remaining for v in vehicles])
+        miss = np.array([min(v.session_remaining, v.mission_remaining) for v in vehicles])
+        pri = np.array([v.id in priority_ids for v in vehicles])
+        x_max, x_min = np.zeros((n, H)), np.zeros((n, H))
+        for i, v in enumerate(vehicles):
+            dwell = max(0, min(H, v.departure_idx - t))
+            x_max[i, :dwell] = v.p_max_kw
             if pri[i] and miss[i] > 1e-6 and not soft:
-                xm = min(self.x_min, float(e["p_max"]))
-                n_full = int(np.floor(miss[i] / (xm * dt) + 1e-9))
-                n_full_c = min(n_full, w)
-                X_min[i, :n_full_c] = xm
-                if n_full < w:
-                    X_min[i, n_full] = max(0.0, miss[i] - n_full * xm * dt) / dt
-        X_min = np.minimum(X_min, X_max)
-
-        tou_h = np.asarray(tou[:H], dtype=float)
-        net_offset = np.asarray(pv[:H], dtype=float) + np.asarray(bess[:H], dtype=float)
+                x_min[i] = self._minimum_profile(miss[i], v.p_max_kw, dwell, H)
+        x_min = np.minimum(x_min, x_max)
 
         x = cp.Variable((n, H))
         g = cp.Variable(H, nonneg=True)
         P = cp.sum(x, axis=0)
         deliv = cp.sum(x, axis=1) * dt
-        cons = [x >= X_min, x <= X_max, P <= self.site_kw, deliv <= sess, g >= P - net_offset]
-        obj = (self.a1 * cp.sum(cp.multiply(tou_h, g)) * dt
+        cons = [x >= x_min, x <= x_max, P <= self.site_kw, deliv <= sess, g >= P - (pv[:H] + bess[:H])]
+        obj = (self.a1 * cp.sum(cp.multiply(tou[:H], g)) * dt
                + self.a2 * cp.square(cp.sum(sess - deliv))
                + self.a3 * cp.sum_squares(P))
         if pri.any():
@@ -111,23 +109,12 @@ class TOUOptimizer:
             else:
                 cons.append(deliv[pri] >= miss[pri])
 
-        prob = cp.Problem(cp.Minimize(obj), cons)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            try:
-                prob.solve(solver=self.solver, verbose=False)
-                status = prob.status
-            except cp.SolverError as exc:
-                status = f"solver_error:{exc.__class__.__name__}"
-        wall = (time.perf_counter() - t0) * 1000.0
-        stats = prob.solver_stats
-        res = OptResult(status=status, ids=ids, schedule=np.zeros((n, H)), horizon=H,
-                        solve_ms=wall, solver=self.solver, n_vars=n * H + H, soft=soft,
-                        solver_ms=(stats.solve_time or 0.0) * 1000.0 if stats else 0.0)
-        if status in OK and x.value is not None:
-            xv = np.clip(np.asarray(x.value), 0.0, X_max)
-            res.schedule = xv
-            res.objective = float(prob.value)
-            d = xv.sum(axis=1) * dt
-            res.mission_shortfall = {ids[i]: float(max(0.0, miss[i] - d[i])) for i in range(n) if pri[i]}
+        status = solve_problem(cp.Problem(cp.Minimize(obj), cons), self.solver)
+        res = OptResult(status, [v.id for v in vehicles], np.zeros((n, H)), H)
+        if res.ok:
+            res.schedule = np.clip(x.value, 0.0, x_max)
+            delivered = res.schedule.sum(axis=1) * dt
+            res.mission_shortfall = {v.id: max(0.0, miss[i] - delivered[i])
+                                     for i, v in enumerate(vehicles) if pri[i]}
+        res.solve_ms = (time.perf_counter() - t0) * 1000.0
         return res

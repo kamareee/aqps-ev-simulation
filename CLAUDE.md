@@ -40,8 +40,12 @@ Read first: `docs/fix_plan_v3.md` (current plan and decisions), `docs/review_202
 - `scripts/download_aemo_pv.py`, `scripts/prepare_aemo_pv.py`: real PV data.
 - `data_generator.py`: scenarios and E2 injections.
 - `src/aqps/`: `tou_optimization.py` (L2), `priority_selection.py` (L0), `queue_manager.py` (L1),
-  `scheduler.py` (static / RT / RT-ET), `impact_preview.py`, `baselines.py`, `legacy_v1.py` (submitted method).
-- `run_all_experiments.py`: E1–E7.
+  `scheduler.py` (static / RT / RT-ET), `impact_preview.py`, `baselines.py` (LLF, EDF, Priority-LLF, MPC-only),
+  `offline.py` (perfect-information MIQP), `legacy_v1.py` (submitted method). Every method takes a `StepInput`
+  and returns a `StepResult` (`interface.py`) and is registered in `SCHEDULERS` (`__init__.py`).
+- `src/experiments/`: `definitions.py` (E1–E9), `simulation.py` (the only place vehicle energy changes),
+  `metrics.py` (`runs.csv` columns), `store.py` (raw cache, summaries, manifests), `inputs.py`, `disruptions.py`.
+- `run_all_experiments.py`: command line only.
 - `postprocess/`: figures, tables and `paper/numbers.tex` from committed results (`python -m postprocess.build`).
 - `paper/`: generated figures/tables/numbers (do not edit by hand).
 - `legacy/`: superseded code and documents (kept for traceability, not used).
