@@ -1,5 +1,5 @@
 """
-Experiment runner (revision v3): E1-E7.
+Experiment runner (revision v3): E1-E7, plus E8-E9 for the thesis examination.
 
 Layout (plan §4a)
   results/<EXP>/manifest.json            git hash, config hash+snapshot, seeds, machine, versions
@@ -32,7 +32,7 @@ import pandas as pd
 import yaml
 
 from src.aqps import (AQPSScheduler, AQPSv1Scheduler, EDFScheduler, LLFScheduler, MPCOnlyScheduler,
-                      OfflineOptimal, Vehicle)
+                      OfflineOptimal, PriorityLLFScheduler, Vehicle)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(ROOT, "config", "experiments.yaml")
@@ -159,6 +159,8 @@ def simulate(method: str, records: List[Dict], env: Dict, fleet_size: int, n_evs
         sched_obj = LLFScheduler(n_evse, site_kw, dt)
     elif method == "EDF":
         sched_obj = EDFScheduler(n_evse, site_kw, dt)
+    elif method == "Priority-LLF":
+        sched_obj = PriorityLLFScheduler(cfg, n_evse, site_kw, dt)
     else:
         raise ValueError(method)
 
@@ -182,10 +184,14 @@ def simulate(method: str, records: List[Dict], env: Dict, fleet_size: int, n_evs
         if method == "Offline-Optimal":
             cmds = {v.id: float(sched[v.id][t]) for v in present if sched[v.id][t] > 1e-6}
             out = {}
-        elif method in ("LLF", "EDF"):
+        elif method in ("LLF", "EDF", "Priority-LLF"):
             out = sched_obj.step(t, present)
             cmds = out["commands"]
             agg["all_ms"] += out["all_ms"]
+            if "events" in out:
+                agg["pre"] += len(out["events"]["preempted"])
+                agg["sr"] += len(out["events"]["safe_released"])
+                agg["esc"] += len(out["events"]["escalation_new"])
         else:
             pv_h = pv_forecast_window(fc, act[t], t)
             tou_h, bess_h = tou[t:], bess[t:]
@@ -611,7 +617,43 @@ def e7(R: Runner, cfg, sel):
     R.write_summary("E7", out)
 
 
-EXPS = {"E1": e1, "E2": e2, "E3": e3, "E4": e4, "E5": e5, "E6": e6, "E7": e7}
+def e8(R: Runner, cfg, sel):
+    """E1 without PV and BESS (thesis run S4-1)."""
+    c = cfg["experiments"]["E8"]
+    out = []
+    for size in sel.get("fleets") or c["fleets"]:
+        data, M, site = fleet_ctx(size, cfg)
+        env = dict(data["environment"])
+        zero = [0.0] * int(env["n_steps"])
+        env.update(pv_forecast=zero, pv_actual=zero, bess=zero)
+        for sc in sel.get("scenarios") or c["scenarios"]:
+            for m in sel.get("methods") or c["methods"]:
+                out.append(R.run("E8", f"{m}_{sc}_{size}EV_noPVBESS", lambda m=m, sc=sc, env=env: simulate(
+                    m, data["scenarios"][sc], env, size, M, site, cfg), {"scenario": sc, "pv_bess": False}))
+    R.write_summary("E8", out)
+
+
+def e9(R: Runner, cfg, sel):
+    """Priority-first LLF on the E1 cases and on the E3 random days (thesis run S4-2)."""
+    c, c3 = cfg["experiments"]["E9"], cfg["experiments"]["E3"]
+    m, out = c["method"], []
+    for size in sel.get("fleets") or c["fleets"]:
+        data, M, site = fleet_ctx(size, cfg)
+        for sc in sel.get("scenarios") or c["scenarios"]:
+            out.append(R.run("E9", f"a_{m}_{sc}_{size}EV", lambda sc=sc: simulate(
+                m, data["scenarios"][sc], data["environment"], size, M, site, cfg),
+                {"part": "a_main_cases", "scenario": sc}))
+    data, M, site = fleet_ctx(c3["fleet"], cfg)
+    s0, s1 = c3["seeds"]
+    for seed in list(range(s0, s1 + 1))[: sel.get("n_seeds") or None]:
+        recs, inj = disrupt(data["scenarios"][c3["scenario"]], seed, c3["disruption"], data["environment"]["n_steps"])
+        out.append(R.run("E9", f"b_{m}_{c3['scenario']}_seed{seed}", lambda recs=recs, inj=inj: simulate(
+            m, recs, data["environment"], c3["fleet"], M, site, cfg, injections=inj),
+            {"part": "b_random_days", "scenario": c3["scenario"], "seed": seed}))
+    R.write_summary("E9", out)
+
+
+EXPS = {"E1": e1, "E2": e2, "E3": e3, "E4": e4, "E5": e5, "E6": e6, "E7": e7, "E8": e8, "E9": e9}
 
 
 def main():

@@ -4,6 +4,9 @@ Baselines (revision v3). All use the same EVSE count M and gross site limit P_si
 LLF      : non-preemptive EVSE occupancy (an EV keeps its EVSE until finished or departed);
            free EVSEs filled by least laxity; power allocated greedily in laxity order.
 EDF      : as LLF but ordered by departure deadline.
+Priority-LLF : LLF that knows the priority flags. Chargers are allocated by the AQPS Layer-1 rules
+           (just-in-time preemption, Tier 1 and safe release, Tier 2; no Tier 3 rotation), power is
+           given greedily to priority EVs first, then to the others, in laxity order. No optimiser.
 MPC-only : the SAME Layer-2 optimizer and weights as AQPS, no priority set (no Eqs. 8, 10),
            FIFO non-preemptive admission, solved every step.
 Offline  : same objective/constraints, perfect information over the whole window, exact
@@ -21,6 +24,7 @@ import cvxpy as cp
 import numpy as np
 
 from .data_structures import Vehicle
+from .queue_manager import QueueManager
 from .tou_optimization import TOUOptimizer, OK
 
 
@@ -62,6 +66,39 @@ class LLFScheduler(_Greedy):
 class EDFScheduler(_Greedy):
     def key(self, v, t):
         return (v.departure_idx, v.arrival_idx, v.id)
+
+
+class PriorityLLFScheduler(_Greedy):
+    """Separates the effect of the priority rules from the effect of the optimiser (examiners' request)."""
+
+    def __init__(self, cfg: Dict, n_evse: int, site_kw: float, dt_h: float):
+        super().__init__(n_evse, site_kw, dt_h)
+        l1 = cfg["layer1"]
+        self.queue = QueueManager(n_evse, dt_h, l1["rotation_margin"], l1["preempt_slack_h"])
+
+    def step(self, t: int, present: List[Vehicle]) -> Dict:
+        t0 = time.perf_counter()
+        for v in present:
+            v.is_priority = bool(v.roster_priority) and not v.safe_released
+            v.atc_score = -self._lax(v, t)  # waiting priority EVs in laxity order
+        active = {v.id: v for v in present if not v.done}
+        waiting_np = [v for v in active.values() if not v.is_priority and v.id not in self.queue.connected]
+        skip = {v.id for v in waiting_np}
+        _, ev = self.queue.assign(t, [v for v in active.values() if v.id not in skip],
+                                  safe_release=True, rotation=False, atc_order=True)
+        for v in sorted(waiting_np, key=lambda v: (self._lax(v, t), v.arrival_idx, v.id)):
+            if len(self.queue.connected) >= self.M:
+                break
+            self.queue.connected.add(v.id)
+        cap = self.site
+        cmds = {}
+        for v in sorted((active[i] for i in self.queue.connected),
+                        key=lambda v: (not v.is_priority, self._lax(v, t), v.id)):
+            p = max(0.0, min(v.p_max_kw, cap, v.session_remaining / self.dt))
+            cmds[v.id] = p
+            cap -= p
+        return {"commands": cmds, "connected": sorted(self.queue.connected), "events": ev,
+                "l2_solves": 0, "l2_ms": [], "all_ms": (time.perf_counter() - t0) * 1000.0}
 
 
 class MPCOnlyScheduler:

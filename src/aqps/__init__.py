@@ -6,7 +6,7 @@ from .priority_selection import PrioritySelector, L0Result
 from .queue_manager import QueueManager
 from .impact_preview import ImpactPreview, PreviewRecord
 from .scheduler import AQPSScheduler, MODES
-from .baselines import LLFScheduler, EDFScheduler, MPCOnlyScheduler, OfflineOptimal
+from .baselines import LLFScheduler, EDFScheduler, MPCOnlyScheduler, PriorityLLFScheduler, OfflineOptimal
 from .legacy_v1 import AQPSv1Scheduler
 
 __all__ = ["Vehicle", "TOUOptimizer", "OptResult", "PrioritySelector", "L0Result", "QueueManager",
