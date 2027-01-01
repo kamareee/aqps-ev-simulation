@@ -73,3 +73,7 @@ experiments:
        preempt_slack_h: [1.0, 2.0, 3.0, null]}
   E7: {fleet: 45, scenario: S3_PeakStress, shares: [0.3, 0.5, 0.65, 0.8, 0.9],   # S2 version kept in results/E7_S2
        methods: [LLF, EDF, MPC-only, AQPS-static, AQPS-RT-ET]}
+  E8: {fleets: [45, 90], scenarios: [S1_Baseline, S2_Contention, S3_PeakStress],   # E1 without PV and BESS
+       methods: [LLF, EDF, MPC-only, Offline-Optimal, AQPS-static, AQPS-RT-ET]}
+  E9: {fleets: [45, 90], scenarios: [S1_Baseline, S2_Contention, S3_PeakStress],   # plus the E3 random days
+       method: Priority-LLF}
