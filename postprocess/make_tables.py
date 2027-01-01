@@ -12,12 +12,8 @@ import pandas as pd
 
 from . import common as C
 
-SC = {"S1_Baseline": "S1", "S2_Contention": "S2", "S3_PeakStress": "S3"}
-
 
 def f(x, d=1):
-    if x is None or (isinstance(x, float) and not np.isfinite(x)):
-        return "--"
     t = f"{x:,.{d}f}".replace(",", "{,}")
     return "$-$" + t[1:] if t.startswith("-") else t
 
@@ -38,11 +34,13 @@ def write(name, body):
     print("  table", name)
 
 
-def table(env, caption, label, colspec, header, rows, size="\\footnotesize", notes=None, colsep=None):
-    out = [f"\\begin{{{env}}}[{'!t' if env.endswith('*') else '!htbp'}]", "\\centering", size] + ([f"\\setlength{{\\tabcolsep}}{{{colsep}}}"] if colsep else []) + [ f"\\caption{{{caption}}}", f"\\label{{{label}}}",
-           f"\\begin{{tabular}}{{{colspec}}}", "\\toprule", header + " \\\\", "\\midrule"]
-    out += rows
-    out += ["\\bottomrule", "\\end{tabular}"]
+def table(env, caption, label, colspec, header, rows, notes=None, colsep=None):
+    placement = "!t" if env.endswith("*") else "!htbp"
+    out = [f"\\begin{{{env}}}[{placement}]", "\\centering", "\\footnotesize"]
+    if colsep:
+        out.append(f"\\setlength{{\\tabcolsep}}{{{colsep}}}")
+    out += [f"\\caption{{{caption}}}", f"\\label{{{label}}}", f"\\begin{{tabular}}{{{colspec}}}",
+            "\\toprule", header + " \\\\", "\\midrule", *rows, "\\bottomrule", "\\end{tabular}"]
     if notes:
         out.append(f"\\par\\vspace{{2pt}}\\parbox{{\\linewidth}}{{\\scriptsize {notes}}}")
     out.append(f"\\end{{{env}}}\n")
@@ -53,7 +51,7 @@ def table(env, caption, label, colspec, header, rows, size="\\footnotesize", not
 def tab_tou():
     t = C.cfg()["tariff"]
     rows = []
-    for k, lab in [("off_peak", "Off-peak"), ("shoulder", "Shoulder"), ("peak", "Peak")]:
+    for k, lab in C.TIER_LABEL.items():
         win = ", ".join(f"{a:02d}:00--{b % 24:02d}:00" for a, b in t[k]["windows"])
         rows.append(f"{lab} & {win} & {t[k]['price']:.2f} \\\\")
     write("tab_tou", table("table", "Time-of-use tariff (AEST).", "tab:tou", "llr",
@@ -65,10 +63,10 @@ def tab_scenarios():
     rows = []
     for n in (45, 90):
         d = C.fleet_data(n)
-        fl = cf[n] if n in cf else cf[str(n)]
+        fl = cf[n]
         for s in C.SCEN:
             m = d["metadata"]["contention"][s]
-            rows.append(f"{n} & {fl['n_evse']} & {int(fl['site_kw'])} & {SC[s]} & {f(100 * m['priority_share'], 1)} & "
+            rows.append(f"{n} & {fl['n_evse']} & {int(fl['site_kw'])} & {C.SCEN_SHORT[s]} & {f(100 * m['priority_share'], 1)} & "
                         f"{f(m['peak_present_over_evse'], 2)} & {f(m['daytime_energy_over_site_capacity'], 2)} & "
                         f"{f(m['total_session_energy_kwh'], 0)} \\\\")
         if n == 45:
@@ -93,7 +91,7 @@ def tab_e1_master():
         for m in C.FIG_METHODS:
             cells = []
             for n in (45, 90):
-                r = d[(d.fleet_size == n) & (d.scenario == s) & (d.method == m)].iloc[0]
+                r = C.one(d, fleet_size=n, scenario=s, method=m)
                 greedy = m in ("LLF", "EDF")
                 cells += [f(r.mission_sufficiency_pct), f(r.nonpriority_fulfil_pct), f(r.energy_total_kwh, 0),
                           f(r.unit_cost_per_kwh, 3), "--" if greedy else str(int(r.total_solves))]
@@ -124,7 +122,7 @@ def tab_e2():
     for c, lab in CASE.items():
         rows.append(f"\\multicolumn{{5}}{{l}}{{\\textit{{Case {lab}}}}} \\\\")
         for m in meths:
-            r = d[(d.case == c) & (d.method == m)].iloc[0]
+            r = C.one(d, case=c, method=m)
             rows.append(f"\\quad {C.LABEL[m]} & {f(r.mission_sufficiency_pct)} & {f(r.nonpriority_fulfil_pct)} & "
                         f"{int(r.safe_releases)} & {int(r.escalation_episodes)} \\\\")
     write("tab_e2_cases", table(
@@ -164,16 +162,14 @@ def tab_e3():
 
 
 # ----------------------------------------------------------------------------- E5
-def tab_e5():
-    d = C.runs("E5")
-    a = d[d.part == "a_et_vs_every_step"]
+def tab_e5_et():
+    a = C.runs("E5").query("part == 'a_et_vs_every_step'")
     rows = []
     for n in (45, 90):
         for s in C.SCEN:
-            rt = a[(a.fleet_size == n) & (a.scenario == s) & (a.method == "AQPS-RT")].iloc[0]
-            et = a[(a.fleet_size == n) & (a.scenario == s) & (a.method == "AQPS-RT-ET")].iloc[0]
+            rt, et = (C.one(a, fleet_size=n, scenario=s, method=m) for m in ("AQPS-RT", "AQPS-RT-ET"))
             rows.append(
-                f"{n} & {SC[s]} & {int(rt.l2_solves)} / {int(et.l2_solves)} & "
+                f"{n} & {C.SCEN_SHORT[s]} & {int(rt.l2_solves)} / {int(et.l2_solves)} & "
                 f"{f(100 * (1 - et.l2_solves / rt.l2_solves), 0)} & {int(rt.total_solves)} / {int(et.total_solves)} & "
                 f"{f(100 * (1 - et.total_solves / rt.total_solves), 0)} & {f(et.l2_solve_ms_mean, 1)} / "
                 f"{f(et.l2_solve_ms_p95, 1)} \\\\")
@@ -183,7 +179,9 @@ def tab_e5():
         f"EVs & Scen. & {H('L2 solves', 'RT / ET')} & {H('Red.', '(\\%)')} & {H('All solves', 'RT / ET')} & "
         f"{H('Red.', '(\\%)')} & {H('L2 ms', 'mean / p95')}", rows, colsep="3pt"))
 
-    b = d[d.part == "b_tmax_sweep"].sort_values("t_max_steps")
+
+def tab_e5_tmax():
+    b = C.runs("E5").query("part == 'b_tmax_sweep'").sort_values("t_max_steps")
     step = C.cfg()["time"]["step_minutes"]
     rows = [f"{int(r.t_max_steps * step)} & {int(r.l2_solves)} & {int(r.total_solves)} & {f(r.nonpriority_fulfil_pct, 2)} & "
             f"{f(r.unit_cost_per_kwh, 4)} \\\\" for r in b.itertuples()]
@@ -192,15 +190,15 @@ def tab_e5():
         f"{H('$T_\\mathrm{max}$', '(min)')} & {H('L2', 'solves')} & {H('All', 'solves')} & {H('Non-pr.', '(\\%)')} & "
         f"{H('Unit cost', '(\\$/kWh)')}", rows))
 
-    c = d[d.part == "c_scalability"]
+
+def tab_e5_scal():
+    c = C.runs("E5").query("part == 'c_scalability'")
     rows = []
     for n in (45, 90, 180):
         for ratio in (2, 3, 4):
-            g = c[(c.fleet_size == n) & (c.ratio == ratio)].set_index("method")
-            et = g.loc["AQPS-RT-ET"]
+            llf, et = (C.one(c, fleet_size=n, ratio=ratio, method=m) for m in ("LLF", "AQPS-RT-ET"))
             cells = []
-            for m in ("LLF", "AQPS-RT-ET"):
-                r = g.loc[m]
+            for r in (llf, et):
                 cells += [f(r.nonpriority_fulfil_pct), f(r.unit_cost_per_kwh, 3)]
             rows.append(f"{n} & {ratio}:1 ({int(et.n_evse)}) & " + " & ".join(cells) +
                         f" & {f(et.l2_solve_ms_mean, 0)} / {f(et.l2_solve_ms_p95, 0)} \\\\")
@@ -216,9 +214,14 @@ def tab_e5():
 
 
 # ----------------------------------------------------------------------------- E6
+def sweep(exp, param):
+    """Rows of one E6 sweep, indexed by the swept value (inf = the config's null)."""
+    d = C.runs(exp).query("param == @param")
+    return d.set_index(d.value.fillna(np.inf)).sort_index()
+
+
 def tab_e6():
     """E6 one-at-a-time sensitivity, AQPS-RT-ET, 90 EVs: S2 (results/E6_S2) | S3 (results/E6)."""
-    D = {"S2": C.runs("E6_S2"), "S3": C.runs("E6")}
     c = C.cfg()
     dflt = {"alpha2": c["optimizer"]["alpha2"], "alpha3": c["optimizer"]["alpha3"],
             "pv_dev_threshold_kw": c["event_trigger"]["pv_dev_threshold_kw"],
@@ -227,6 +230,7 @@ def tab_e6():
     lab = {"alpha2": "$\\alpha_2$", "alpha3": "$\\alpha_3$", "pv_dev_threshold_kw": "$\\tau_\\mathrm{pv}$ (kW)",
            "preempt_slack_h": "$\\delta$ (h)", "k_atc": "$k_\\mathrm{ATC}$ (four vehicles per charger)",
            "reserve_frac": "$r_i$ (\\% of $C_i$)"}
+
     def val(p, v):
         if not np.isfinite(v):
             return "eager"
@@ -235,11 +239,11 @@ def tab_e6():
         if p == "reserve_frac":
             return f"{100 * v:g}"
         return f"{v:g}"
+
     rows = []
     for p in ["alpha2", "alpha3", "pv_dev_threshold_kw", "preempt_slack_h", "k_atc", "reserve_frac"]:
         rows.append(f"\\multicolumn{{9}}{{l}}{{\\textit{{{lab[p]}}}}} \\\\")
-        x2 = D["S2"][D["S2"].param == p].assign(k=lambda z: z.value.fillna(np.inf)).sort_values("k").set_index("k")
-        x3 = D["S3"][D["S3"].param == p].assign(k=lambda z: z.value.fillna(np.inf)).sort_values("k").set_index("k")
+        x2, x3 = sweep("E6_S2", p), sweep("E6", p)
         assert list(x2.index) == list(x3.index), p
         for k in x2.index:
             star = "$^\\ast$" if np.isfinite(k) and np.isclose(k, dflt[p]) else ""
@@ -313,7 +317,9 @@ def main():
     tab_e1_master()
     tab_e2()
     tab_e3()
-    tab_e5()
+    tab_e5_et()
+    tab_e5_tmax()
+    tab_e5_scal()
     tab_e6()
     tab_e7()
     tab_guideline()

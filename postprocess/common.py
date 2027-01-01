@@ -16,9 +16,13 @@ import os
 import matplotlib as mpl
 import numpy as np
 import pandas as pd
-import yaml
+from scipy import stats
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from src.experiments.inputs import ROOT
+from src.experiments.inputs import load_config as cfg
+from src.experiments.inputs import load_fleet as fleet_data  # noqa: F401  used as C.fleet_data
+from src.experiments.inputs import load_pv_days as pv_days   # noqa: F401  used as C.pv_days
+
 RES = os.path.join(ROOT, "results")
 OUT = os.path.join(ROOT, "paper")
 FIG_DIR = os.path.join(OUT, "figures")
@@ -44,17 +48,19 @@ HATCH = {"Offline-Optimal": "////"}
 TIER_COLOR = {"off_peak": "#86b6ef", "shoulder": "#2a78d6", "peak": "#104281"}
 TIER_LABEL = {"off_peak": "Off-peak", "shoulder": "Shoulder", "peak": "Peak"}
 
+STEP_H = cfg()["time"]["step_minutes"] / 60.0
+START_H = cfg()["time"]["start_hour"]
+
 INK = "#1f1f1f"
 INK2 = "#555555"
 GRID = "#e3e3e3"
 
 SCEN = ["S1_Baseline", "S2_Contention", "S3_PeakStress"]
+SCEN_SHORT = {"S1_Baseline": "S1", "S2_Contention": "S2", "S3_PeakStress": "S3"}
 SCEN_LABEL = {"S1_Baseline": "S1 Baseline", "S2_Contention": "S2 Contention", "S3_PeakStress": "S3 Peak stress"}
 
-# Figure widths = column and text width of elsarticle [3p,twocolumn] (222 pt and 468 pt), so the
-# 7-8 pt figure fonts print at their nominal size in the manuscript
+# Figure width = text width of elsarticle [3p,twocolumn] (468 pt), so the 7-8 pt figure fonts print at their nominal size in the manuscript
 PT = 1 / 72.27
-W1 = 222 * PT
 W2 = 468 * PT
 
 
@@ -91,39 +97,26 @@ def raw(exp: str, run_id: str) -> dict:
         return json.load(f)
 
 
-def cfg() -> dict:
-    with open(os.path.join(ROOT, "config", "experiments.yaml"), encoding="utf-8") as f:
-        return yaml.safe_load(f)
+def one(d: pd.DataFrame, **where) -> pd.Series:
+    """The single row of d whose columns equal the given values."""
+    for column, value in where.items():
+        d = d[d[column] == value]
+    if len(d) != 1:
+        raise LookupError(f"{len(d)} rows for {where}")
+    return d.iloc[0]
 
 
-def fleet_data(n: int) -> dict:
-    with open(os.path.join(ROOT, f"simulation_data_{n}EVs.json"), encoding="utf-8") as f:
-        return json.load(f)
+def step_to_hour(t):
+    return START_H + np.asarray(t) * STEP_H
 
 
-def pv_days() -> dict:
-    with open(os.path.join(ROOT, "data", "aemo_vic1_selected_days.json"), encoding="utf-8") as f:
-        return json.load(f)
-
-
-def step_to_hour(t, start_hour=6, step_min=15):
-    return start_hour + np.asarray(t) * step_min / 60.0
-
-
-def hour_ticks(ax, h0=6, h1=36, every=3, axis="x"):
+def hour_ticks(ax, h0, h1, every):
     ticks = np.arange(h0, h1 + 1e-9, every)
-    labels = [f"{int(h % 24):02d}:00" for h in ticks]
-    if axis == "x":
-        ax.set_xticks(ticks)
-        ax.set_xticklabels(labels)
-    return ticks
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([f"{int(h % 24):02d}:00" for h in ticks])
 
 
 def ci95(x):
     """Mean and half-width of the two-sided 95 % t confidence interval."""
-    from scipy import stats
     x = np.asarray(x, dtype=float)
-    n = x.size
-    if n < 2:
-        return float(x.mean()), float("nan")
-    return float(x.mean()), float(stats.t.ppf(0.975, n - 1) * x.std(ddof=1) / np.sqrt(n))
+    return float(x.mean()), float(stats.t.ppf(0.975, x.size - 1) * x.std(ddof=1) / np.sqrt(x.size))
