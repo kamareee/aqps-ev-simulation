@@ -1,7 +1,7 @@
 [project]
 name = "aqps-scheduler"
 version = "0.1.0"
-description = "Add your description here"
+description = "Schedule-aware real-time charging scheduler (AQPS) for electric fleet depots"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -11,5 +11,8 @@ dependencies = [
     "matplotlib>=3.10.8",
     "numpy>=2.4.2",
     "pandas>=3.0.0",
-    "pylint>=4.0.4",
+    "scipy>=1.17.0",
 ]
+
+[dependency-groups]
+dev = ["pylint>=4.0.4"]
