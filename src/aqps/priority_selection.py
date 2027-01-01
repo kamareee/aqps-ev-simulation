@@ -22,105 +22,88 @@ from typing import Dict, List, Set
 
 import numpy as np
 
-from .data_structures import Vehicle
-from .tou_optimization import TOUOptimizer, OK
+from .interface import StepInput
+from .tou_optimization import TOUOptimizer
+from .vehicle import Vehicle
 
 
 @dataclass
 class L0Result:
-    priority_ids: Set[str]
-    escalated_ids: List[str]
+    escalated_ids: List[str] = field(default_factory=list)
     solves: int = 0
     solve_ms: float = 0.0
     committed_infeasible: bool = False
-    scores: Dict[str, float] = field(default_factory=dict)
 
 
 class PrioritySelector:
-    def __init__(self, optimizer: TOUOptimizer, n_evse: int, dt_h: float, k_atc: float,
-                 w_min: float, tol_kwh: float = 0.01):
+    def __init__(self, cfg: Dict, optimizer: TOUOptimizer, n_evse: int):
+        l0 = cfg["layer0"]
         self.opt = optimizer
-        self.M = int(n_evse)
-        self.dt = float(dt_h)
-        self.k = float(k_atc)
-        self.w_min = float(w_min)
-        self.tol = float(tol_kwh)
+        self.M = n_evse
+        self.dt = optimizer.dt
+        self.k = l0["k_atc"]
+        self.w_min = l0["w_min_candidate"]
+        self.tol = l0["feas_tol_kwh"]
 
-    # ---------------------------------------------------------------- ATC
-    def score(self, vehicles: List[Vehicle], t: int) -> Dict[str, float]:
-        ps, ss = {}, {}
-        for v in vehicles:
-            p = max(self.dt, v.mission_remaining / max(v.p_max_kw, 1e-6))
-            s = (v.departure_idx - t) * self.dt - p
-            ps[v.id], ss[v.id] = p, s
-        if not ps:
-            return {}
-        pbar = float(np.mean(list(ps.values())))
-        out = {}
-        for v in vehicles:
-            pi = (v.trip_criticality_w / ps[v.id]) * math.exp(-max(0.0, ss[v.id]) / (self.k * pbar))
-            v.atc_score = pi
-            out[v.id] = pi
-        return out
+    def score(self, vehicles: List[Vehicle], t: int) -> None:
+        """Set the ATC urgency (Eq. 12) of every vehicle."""
+        if not vehicles:
+            return
+        hours = [max(self.dt, v.mission_remaining / v.p_max_kw) for v in vehicles]
+        mean_hours = float(np.mean(hours))
+        for v, p in zip(vehicles, hours):
+            slack = (v.departure_idx - t) * self.dt - p
+            v.atc_score = (v.trip_criticality_w / p) * math.exp(-max(0.0, slack) / (self.k * mean_hours))
 
-    def is_candidate(self, v: Vehicle) -> bool:
-        return (not v.safe_released) and (v.roster_priority or v.trip_criticality_w >= self.w_min)
+    def _is_candidate(self, v: Vehicle) -> bool:
+        return not v.done and not v.safe_released and (v.roster_priority or v.trip_criticality_w >= self.w_min)
 
-    # ---------------------------------------------------------- feasibility
     def _dwell_ok(self, v: Vehicle, t: int) -> bool:
-        return v.mission_remaining <= v.p_max_kw * max(0, v.departure_idx - t) * self.dt + self.tol
+        return v.mission_remaining <= v.p_max_kw * (v.departure_idx - t) * self.dt + self.tol
 
-    def _qp_feasible(self, test: List[Vehicle], t, tou, pv, bess):
-        evs = [{"id": v.id, "session_rem": v.session_remaining, "mission_rem": v.mission_remaining,
-                "p_max": v.p_max_kw, "dep_idx": v.departure_idx, "is_priority": True} for v in test]
-        if not evs:
-            return True, 0.0, False
-        r = self.opt.solve(t, evs, tou, pv, bess)
-        ok = r.status in OK and all(sf <= self.tol for sf in r.mission_shortfall.values())
-        return ok, r.solve_ms, True
-
-    # ---------------------------------------------------------------- select
-    def select(self, present: List[Vehicle], connected_ids: Set[str], t: int,
-               tou, pv, bess) -> L0Result:
-        cands = [v for v in present if self.is_candidate(v) and not v.done]
-        scores = self.score(present, t)
-        committed = [v for v in cands if v.id in connected_ids and v.is_priority
-                     and v.mission_remaining > self.tol]
-        met = [v for v in cands if v.is_priority and v.mission_remaining <= self.tol]
-        new = [v for v in cands if v not in committed and v not in met and v.mission_remaining > self.tol]
-        hopeless = [v for v in new if not self._dwell_ok(v, t)]   # escalated directly
-        new = [v for v in new if self._dwell_ok(v, t)]
-        new.sort(key=lambda v: (-scores.get(v.id, 0.0), v.arrival_idx, v.id))
-        hopeless.sort(key=lambda v: (-scores.get(v.id, 0.0), v.arrival_idx, v.id))
+    def select(self, obs: StepInput, connected_ids: Set[str]) -> L0Result:
+        """Set is_priority on every present vehicle; report the candidates that could not be served."""
+        self.score(obs.present, obs.t)
+        met, committed, new = [], [], []
+        for v in filter(self._is_candidate, obs.present):
+            if v.mission_remaining <= self.tol:
+                if v.is_priority:
+                    met.append(v)
+            elif v.is_priority and v.id in connected_ids:
+                committed.append(v)
+            else:
+                new.append(v)
+        new.sort(key=lambda v: (-v.atc_score, v.arrival_idx, v.id))
+        hopeless = [v for v in new if not self._dwell_ok(v, obs.t)]   # escalated directly
+        new = [v for v in new if self._dwell_ok(v, obs.t)]
         slots = max(0, self.M - len(committed))
-
-        res = L0Result(priority_ids=set(), escalated_ids=[], scores=scores)
+        res = L0Result()
 
         def feasible(q: int) -> bool:
-            prefix = new[:q]
-            ok, ms, solved = self._qp_feasible(committed + prefix[:slots], t, tou, pv, bess)
-            res.solves += int(solved)
-            res.solve_ms += ms
-            return ok
+            test = committed + new[:q][:slots]
+            if not test:
+                return True
+            r = self.opt.solve(obs.t, test, {v.id for v in test}, obs.tou, obs.pv, obs.bess)
+            res.solves += 1
+            res.solve_ms += r.solve_ms
+            return r.ok and all(short <= self.tol for short in r.mission_shortfall.values())
 
-        best = 0
+        accepted = 0
         if new and feasible(len(new)):
-            best = len(new)
-        elif new or committed:
-            if not feasible(0):
-                res.committed_infeasible = True   # committed EVs stay; all new escalate
-            else:
-                lo, hi = 1, len(new) - 1
-                while lo <= hi:
-                    mid = (lo + hi) // 2
-                    if feasible(mid):
-                        best, lo = mid, mid + 1
-                    else:
-                        hi = mid - 1
+            accepted = len(new)
+        elif (new or committed) and not feasible(0):
+            res.committed_infeasible = True   # committed EVs stay; all new ones escalate
+        else:
+            lo, hi = 1, len(new) - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if feasible(mid):
+                    accepted, lo = mid, mid + 1
+                else:
+                    hi = mid - 1
 
-        chosen = {v.id for v in committed} | {v.id for v in met} | {v.id for v in new[:best]}
-        res.priority_ids = chosen
-        res.escalated_ids = [v.id for v in new[best:]] + [v.id for v in hopeless]
-        for v in present:
+        chosen = {v.id for v in committed + met + new[:accepted]}
+        for v in obs.present:
             v.is_priority = v.id in chosen
+        res.escalated_ids = [v.id for v in new[accepted:] + hopeless]
         return res
